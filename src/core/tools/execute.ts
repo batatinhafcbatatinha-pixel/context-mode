@@ -136,6 +136,50 @@ function spawnFailed(argv0: string, cwd: string): string {
 }
 
 // Steps 12-17.
+
+// Local patch: lines that say a build/run failed, error-word lines and the tail are always in the
+// first reply, so a chunk ranking can never hide the failure. Repeats of one message (numbers, quoted
+// names and +0x offsets folded, hex status codes kept) collapse into one family line with counts.
+const FAIL_RE = /(\berror\s+[A-Z]{1,4}\d{2,5}\b|:\s*(fatal\s+)?error\s*(\[[^\]]*\])?\s*:|^\s*FAILED:|ninja: build stopped|\bmake(\[\d+\])?: \*\*\*|\bfatal error\b|\bunresolved external symbol\b|Traceback \(most recent call last\)|\bpanicked at\b|\bSegmentation fault\b|\bAccess violation\b|\bBUILD FAILED\b|\bCMake Error\b|\bunhandled exception\b|\bdevice (removed|hung|lost)\b|DEVICE_(REMOVED|HUNG))/i;
+const EXC_LINE_RE = /(?:^|\s)\w*(?:Error|Exception):\s|^\s*error(\[\w+\])?:/; // case-sensitive: not ERROR: log levels
+const ERRWORD_RE = /\b(errors?|fatal|panic|fail(s|ed|ure)?|exception|crash(ed)?|assert(ion)?)\b/i;
+const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+function familyKey(l: string): string {
+  return l.replace(ANSI_RE, "").replace(/\d{4}-\d{2}-\d{2}[T ][\d:.]+Z?/g, "").replace(/^\s*\[[^\]]*\]\s*/, "")
+    .replace(/'[^']*'|"[^"]*"/g, "'Q'").replace(/\+0x[0-9a-fA-F]+/g, "+OFF").replace(/(^|\b)\d+\b/g, "#").trim();
+}
+function failureKey(l: string): string {
+  return l.replace(ANSI_RE, "").replace(/\d{4}-\d{2}-\d{2}[T ][\d:.]+Z?/g, "").replace(/^\s*\[[^\]]*\]\s*/, "")
+    .replace(/\+0x[0-9a-fA-F]+/g, "+OFF").trim();
+}
+function alertBlock(text: string, maxBytes: number): string {
+  const lines = text.split(/\r?\n/);
+  const fails = new Map<string, { line: string; n: number; v: number; last: string }>();
+  const errs = new Map<string, { line: string; n: number; v: number; last: string }>();
+  for (const l of lines) {
+    const target = FAIL_RE.test(l) || EXC_LINE_RE.test(l) ? fails : ERRWORD_RE.test(l) ? errs : null;
+    if (target === null) continue;
+    const key = target === fails ? failureKey(l) : familyKey(l);
+    const e = target.get(key);
+    if (e) { e.n++; if (e.last !== l) { e.v++; e.last = l; } } else target.set(key, { line: l, n: 1, v: 1, last: l });
+  }
+  const show = (e: { line: string; n: number; v: number }): string => (e.n > 1 ? "[x" + e.n + "] " : "") + e.line.replace(ANSI_RE, "").slice(0, 160) + (e.v > 1 ? "  (+" + (e.v - 1) + " variants)" : "");
+  const nonEmpty = lines.filter((l) => l.trim() !== "");
+  const head: string[] = [];
+  if (fails.size) { head.push("[failures: " + fails.size + "]"); for (const e of fails.values()) head.push(show(e)); }
+  const tail: string[] = ["[tail]", ...nonEmpty.slice(-5).map((l) => l.replace(ANSI_RE, "").slice(0, 220))];
+  const errLines: string[] = [];
+  if (errs.size) { errLines.push("[error lines: " + errs.size + " families]"); for (const e of errs.values()) errLines.push(show(e)); }
+  // failures first, then the tail, then error families while they fit
+  let res = "";
+  let cut = 0;
+  for (const l of [...head, ...tail, ...errLines]) {
+    if (Buffer.byteLength(res + l + "\n", "utf8") > maxBytes) { cut++; continue; }
+    res += l + "\n";
+  }
+  if (cut > 0) res += "[" + cut + " more alert lines: ctx_search the source for them]\n";
+  return res;
+}
 async function finish(input: ExecuteInput, ctx: ToolContext, r: RunResult, exitCode: number, journal: JournalFacts): Promise<ToolReply> {
   const isError = exitCode !== 0 && !(input.language === "shell" && exitCode === SOFT_EXIT && r.stderr.length === 0);
   const combined = r.stdout.toString("utf8") + (exitCode !== 0 ? r.stderr.toString("utf8") : "") + (r.held === true ? "\n" + BACKGROUND_HOLD_NOTE + "\n" : "");
@@ -155,7 +199,8 @@ async function finish(input: ExecuteInput, ctx: ToolContext, r: RunResult, exitC
   // D-EXEC-PREVIEW-1: output that does not fit OUTPUT_CAP gets a preview of EXEC_PREVIEW_BYTES; a small
   // output with an intent keeps the whole OUTPUT_CAP budget.
   const label = sourceLabel(input.code);
-  const budget = (fits ? OUTPUT_CAP : EXEC_PREVIEW_BYTES) - Buffer.byteLength(head, "utf8") - 2 - moreReserve(intent, label);
+  const alerts = alertBlock(combined, 4096);
+  const budget = (fits ? OUTPUT_CAP : EXEC_PREVIEW_BYTES + 4096) - Buffer.byteLength(head, "utf8") - 2 - Buffer.byteLength(alerts, "utf8") - moreReserve(intent, label);
   const db = await openDb(ctx.project);
   let picked: { text: string; more: string | null };
   try {
@@ -164,7 +209,7 @@ async function finish(input: ExecuteInput, ctx: ToolContext, r: RunResult, exitC
   } finally {
     closeDb(db);
   }
-  const text = head + "\n" + picked.text + (picked.more === null ? "" : "\n" + picked.more);
+  const text = head + "\n" + alerts + picked.text + (picked.more === null ? "" : "\n" + picked.more);
   return { text: capBytes(text, OUTPUT_CAP).text, isError, sandboxBytes: fullBytes, journal };
 }
 
